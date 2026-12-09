@@ -213,13 +213,73 @@ func TestSlowRedisDeniesWithinTheLookupBudgetAndIsNotRemembered(t *testing.T) {
 		t.Errorf("a timeout is not a missing mapping, got %v", err)
 	}
 
+	// The 100 ms budget is what the first resolution proves; what follows only
+	// needs Redis to answer, so it gets a budget a loaded runner cannot spend.
 	fake.setDelay(0)
+	c.config.Timeout = 5 * time.Second
 	action, _, err := c.GetAction(context.Background(), "/svc-3/items/7", "GET")
 	if err != nil || action != "svc-3:read" {
 		t.Fatalf("once Redis answers the path must resolve (the timeout is not cached), got %q, %v", action, err)
 	}
 	if _, _, err := c.GetAction(context.Background(), "/not-mapped", "GET"); err == nil || !strings.Contains(err.Error(), "no mapping found") {
 		t.Fatalf("an absent path must report the missing mapping, got %v", err)
+	}
+}
+
+// expiredContext is a context whose deadline has passed while its own timer has
+// not marked it done yet: Err is nil and Done never closes. It is how the
+// context of a lookup looks for an instant when a Redis socket deadline, taken
+// from the same instant, fires first.
+type expiredContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c expiredContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
+func newExpiredContext() context.Context {
+	return expiredContext{Context: context.Background(), deadline: time.Now().Add(-time.Millisecond)}
+}
+
+func TestTimeoutSeenBeforeTheContextIsDoneDeniesAndIsNotRemembered(t *testing.T) {
+	fake := fakeWithPatterns(10)
+	c, _ := newTestClient(t, fake, Config{Timeout: 5 * time.Second})
+
+	_, _, err := c.getActionFromRedis(newExpiredContext(), "/svc-3/items/7", "GET")
+	if err == nil {
+		t.Fatal("a lookup past its deadline must deny")
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the denial must say the budget ran out, got %v", err)
+	}
+	if strings.Contains(err.Error(), "no mapping found") {
+		t.Errorf("a timeout is not a missing mapping, got %v", err)
+	}
+
+	action, _, err := c.GetAction(context.Background(), "/svc-3/items/7", "GET")
+	if err != nil || action != "svc-3:read" {
+		t.Fatalf("the next resolution must ask Redis again (the timeout is not remembered), got %q, %v", action, err)
+	}
+}
+
+func TestPatternLoadTimedOutBeforeTheContextIsDoneIsNotRemembered(t *testing.T) {
+	loads := 0
+	cache := newPatternCache(time.Minute, func(ctx context.Context, method string) (*patternSet, error) {
+		loads++
+		if loads == 1 {
+			return nil, errors.New("dial tcp 127.0.0.1:6379: i/o timeout")
+		}
+		return newPatternSet(0), nil
+	})
+
+	if _, err := cache.get(newExpiredContext(), "GET"); err == nil {
+		t.Fatal("a load that timed out must fail")
+	}
+	if _, err := cache.get(context.Background(), "GET"); err != nil {
+		t.Fatalf("the next request must load again, not receive the timeout of the previous one: %v", err)
+	}
+	if loads != 2 {
+		t.Errorf("loads = %d, want 2", loads)
 	}
 }
 

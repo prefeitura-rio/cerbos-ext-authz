@@ -32,6 +32,29 @@ const (
 	loadRetryInterval = time.Second
 )
 
+// budgetSpent reports whether the context of a resolution was cancelled or ran
+// out of time. The Redis client takes the deadline of its sockets from the
+// context, and the socket deadline can fire before the timer of the context has
+// marked it done: for that instant a command fails with an i/o timeout while
+// ctx.Err() is still nil. Comparing the deadline itself makes that timeout count
+// as what it is, the end of the budget, not a failure of Redis.
+func budgetSpent(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
+}
+
+// budgetError is the error of a resolution that ran out of its budget: the one
+// of the context when it is already set, otherwise the end of the deadline.
+func budgetError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
+}
+
 // compiledPattern is one mapping of Redis with its regex compiled once.
 type compiledPattern struct {
 	id      string
@@ -242,7 +265,7 @@ func (p *patternCache) get(ctx context.Context, method string) (*patternSet, err
 		return nil, err
 	}
 	set, err := p.loadNow(ctx, method)
-	if err != nil && ctx.Err() != nil {
+	if err != nil && budgetSpent(ctx) {
 		// The caller gave up or ran out of budget: that says nothing about
 		// the next request, so it is not remembered.
 		return nil, err
