@@ -184,9 +184,9 @@ func (c *client) getActionFromRedis(ctx context.Context, path, method string) (s
 		log.Printf("[MAPPING] ✓ Cache HIT: %s %s -> mapping_%s", method, pathLog, mappingID)
 		return c.getMappingDetails(ctx, mappingID, path, method)
 	}
-	if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() != nil {
+	if err != nil && !errors.Is(err, redis.Nil) && budgetSpent(ctx) {
 		// Out of budget (or the caller left): deny, do not guess.
-		return "", nil, ctx.Err()
+		return "", nil, budgetError(ctx)
 	}
 
 	return c.patternMatching(ctx, path, method)
