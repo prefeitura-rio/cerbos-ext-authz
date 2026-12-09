@@ -3,6 +3,7 @@ package mapping
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -50,7 +51,15 @@ type Config struct {
 	// Legacy HTTP configuration (for fallback if needed)
 	BaseURL  string
 	APIToken string
-	Timeout  time.Duration
+
+	// Timeout is the budget of one resolution (every Redis command it sends,
+	// together). When it runs out the lookup fails and the request is denied.
+	// Zero leaves the lookup bound only by the context of the request.
+	Timeout time.Duration
+
+	// PatternsTTL is how long the compiled patterns of a method (and the paths
+	// found to have no mapping) stay in memory. Zero means 30 seconds.
+	PatternsTTL time.Duration
 
 	MockMode bool
 }
@@ -60,36 +69,64 @@ type client struct {
 	config      *Config
 	redisClient *redis.Client
 	httpClient  *http.Client // Kept for legacy/fallback support
+	patterns    *patternCache
 }
+
+const (
+	mappingsKey       = "heimdall:mappings:all"
+	patternsKeyPrefix = "heimdall:mappings:patterns:"
+	lookupKeyPrefix   = "heimdall:mappings:lookup:"
+	lookupCacheTTL    = 5 * time.Minute
+
+	// maxSkippedLogged is how many skipped mapping ids a load names in its log line.
+	maxSkippedLogged = 10
+)
 
 // NewClient creates a new mapping service client
 func NewClient(config *Config) Client {
 	// Initialize Redis client if configuration is provided
 	var redisClient *redis.Client
 	if config.RedisSentinelHosts != "" && config.RedisSentinelService != "" {
-		// Parse sentinel hosts
-		hosts := strings.Split(config.RedisSentinelHosts, ",")
-		for i, host := range hosts {
-			hosts[i] = strings.TrimSpace(host)
-		}
-
-		redisClient = redis.NewFailoverClient(&redis.FailoverOptions{
-			MasterName:    config.RedisSentinelService,
-			SentinelAddrs: hosts,
-			Password:      config.RedisPassword,
-			DB:            0,
-		})
+		options := failoverOptions(config)
+		redisClient = redis.NewFailoverClient(options)
 		log.Printf("[MAPPING] Redis client initialized: sentinel=%s, hosts=%v",
-			config.RedisSentinelService, hosts)
+			config.RedisSentinelService, options.SentinelAddrs)
 	}
 
-	return &client{
+	return newClientWithRedis(config, redisClient)
+}
+
+// failoverOptions are the options of the Redis (Sentinel) client of the mappings.
+func failoverOptions(config *Config) *redis.FailoverOptions {
+	hosts := strings.Split(config.RedisSentinelHosts, ",")
+	for i, host := range hosts {
+		hosts[i] = strings.TrimSpace(host)
+	}
+
+	return &redis.FailoverOptions{
+		MasterName:    config.RedisSentinelService,
+		SentinelAddrs: hosts,
+		Password:      config.RedisPassword,
+		DB:            0,
+		// Without it the client ignores the deadline of the context and a
+		// blocked command waits for its own socket timeouts (and retries),
+		// which would defeat the budget of the lookup (Config.Timeout).
+		ContextTimeoutEnabled: true,
+	}
+}
+
+// newClientWithRedis builds the client around an already created Redis client
+// (nil when Redis is not configured).
+func newClientWithRedis(config *Config, redisClient *redis.Client) *client {
+	c := &client{
 		config:      config,
 		redisClient: redisClient,
 		httpClient: &http.Client{
 			Timeout: config.Timeout,
 		},
 	}
+	c.patterns = newPatternCache(config.PatternsTTL, c.loadPatterns)
+	return c
 }
 
 // GetAction resolves (path, method) to an action using Redis mappings
@@ -104,7 +141,14 @@ func (c *client) GetAction(ctx context.Context, path, method string) (string, *M
 		return "", nil, fmt.Errorf("Redis mappings not configured - service unavailable")
 	}
 
-	// Try Redis lookup directly (no local caching needed since Redis is already fast)
+	// The resolution has its own budget: whatever the request context allows, it
+	// gives up (and the request is denied) when Timeout runs out.
+	if c.config.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, c.config.Timeout)
+		defer cancel()
+	}
+
 	action, mapping, err := c.getActionFromRedis(ctx, path, method)
 	if err != nil {
 		return "", nil, fmt.Errorf("mapping lookup failed for %s %s: %w", method, logsafe.Path(path), err)
@@ -117,32 +161,57 @@ func (c *client) GetAction(ctx context.Context, path, method string) (string, *M
 	return action, mapping, nil
 }
 
-// getActionFromRedis implements the Redis lookup algorithm from the spec
+// getActionFromRedis resolves (path, method) in three steps:
+//  1. a path already found to have no mapping (kept in memory with the patterns)
+//     is denied without touching Redis;
+//  2. the lookup key of the path (written by a previous match) gives the mapping
+//     id, whose details are read from Redis;
+//  3. otherwise the path is matched against the patterns of the method, which are
+//     kept in memory with their regex compiled and read from Redis in a fixed
+//     number of commands when they are not there or have expired.
 func (c *client) getActionFromRedis(ctx context.Context, path, method string) (string, *Mapping, error) {
-	// Step 1: Try fast path lookup (cache)
-	cacheKey := fmt.Sprintf("heimdall:mappings:lookup:%s:%s", method, path)
 	// The path may carry a CPF (/citizen/<cpf>): the logs show it masked.
 	pathLog := logsafe.Path(path)
-	log.Printf("[MAPPING] Cache lookup: heimdall:mappings:lookup:%s:%s", method, pathLog)
 
-	mappingID, err := c.redisClient.Get(ctx, cacheKey).Result()
-
-	if err == nil && mappingID != "" {
-		log.Printf("[MAPPING] ✓ Cache HIT: %s %s -> mapping_%s", method, pathLog, mappingID)
-		// Step 2: Get mapping details from cache hit
-		return c.getMappingDetails(ctx, mappingID, path, method)
+	if c.patterns.knownAbsent(method, path) {
+		log.Printf("[MAPPING] ✗ No mapping for %s %s (remembered absence)", method, pathLog)
+		return "", nil, nil
 	}
 
-	// Step 3: Pattern matching fallback
-	log.Printf("[MAPPING] ✗ Cache MISS: %s %s - trying pattern matching", method, pathLog)
-	return c.patternMatchingFallback(ctx, path, method)
+	cacheKey := lookupKeyPrefix + method + ":" + path
+	mappingID, err := c.redisClient.Get(ctx, cacheKey).Result()
+	if err == nil && mappingID != "" {
+		log.Printf("[MAPPING] ✓ Cache HIT: %s %s -> mapping_%s", method, pathLog, mappingID)
+		return c.getMappingDetails(ctx, mappingID, path, method)
+	}
+	if err != nil && !errors.Is(err, redis.Nil) && ctx.Err() != nil {
+		// Out of budget (or the caller left): deny, do not guess.
+		return "", nil, ctx.Err()
+	}
+
+	return c.patternMatching(ctx, path, method)
+}
+
+// toMapping converts a Redis mapping to the Mapping the service uses.
+func toMapping(redisMapping *RedisMapping, path, method string) *Mapping {
+	return &Mapping{
+		Action: redisMapping.ActionName,
+		Path:   path,
+		Method: method,
+		Attributes: map[string]interface{}{
+			"mapping_id":   redisMapping.ID,
+			"path_pattern": redisMapping.PathPattern,
+			"action_id":    redisMapping.ActionID,
+			"description":  redisMapping.Description,
+		},
+	}
 }
 
 // getMappingDetails retrieves mapping details by ID from Redis
 func (c *client) getMappingDetails(ctx context.Context, mappingID, originalPath, originalMethod string) (string, *Mapping, error) {
-	log.Printf("[MAPPING] Fetching details: heimdall:mappings:all[mapping_%s]", mappingID)
+	log.Printf("[MAPPING] Fetching details: %s[mapping_%s]", mappingsKey, mappingID)
 
-	mappingData, err := c.redisClient.HGet(ctx, "heimdall:mappings:all", mappingID).Result()
+	mappingData, err := c.redisClient.HGet(ctx, mappingsKey, mappingID).Result()
 	if err != nil {
 		log.Printf("[MAPPING] ✗ Failed to get mapping details for ID %s: %v", mappingID, err)
 		return "", nil, fmt.Errorf("failed to get mapping details for ID %s: %w", mappingID, err)
@@ -154,91 +223,95 @@ func (c *client) getMappingDetails(ctx context.Context, mappingID, originalPath,
 		return "", nil, fmt.Errorf("failed to parse mapping data for ID %s: %w", mappingID, err)
 	}
 
-	// Convert Redis mapping to our Mapping struct
-	mapping := &Mapping{
-		Action: redisMapping.ActionName,
-		Path:   originalPath,
-		Method: originalMethod,
-		Attributes: map[string]interface{}{
-			"mapping_id":   redisMapping.ID,
-			"path_pattern": redisMapping.PathPattern,
-			"action_id":    redisMapping.ActionID,
-			"description":  redisMapping.Description,
-		},
-	}
-
 	log.Printf("[MAPPING] ✓ Resolved: %s %s -> %s (pattern: %s)", originalMethod, logsafe.Path(originalPath), redisMapping.ActionName, redisMapping.PathPattern)
-	return redisMapping.ActionName, mapping, nil
+	return redisMapping.ActionName, toMapping(&redisMapping, originalPath, originalMethod), nil
 }
 
-// patternMatchingFallback implements pattern matching when cache misses
-func (c *client) patternMatchingFallback(ctx context.Context, path, method string) (string, *Mapping, error) {
-	// Step 1: Get all patterns for the HTTP method (ordered by specificity)
-	patternKey := fmt.Sprintf("heimdall:mappings:patterns:%s", method)
-	log.Printf("[MAPPING] Loading patterns: %s", patternKey)
-
-	mappingIDs, err := c.redisClient.LRange(ctx, patternKey, 0, -1).Result()
+// patternMatching matches the path against the patterns of the method, in the
+// order Heimdall lists them, and keeps the match in the lookup cache. The scan
+// writes a single log line.
+func (c *client) patternMatching(ctx context.Context, path, method string) (string, *Mapping, error) {
+	set, err := c.patterns.get(ctx, method)
 	if err != nil {
-		log.Printf("[MAPPING] ✗ Failed to get patterns for method %s: %v", method, err)
-		return "", nil, fmt.Errorf("failed to get patterns for method %s: %w", method, err)
+		log.Printf("[MAPPING] ✗ Failed to load patterns for method %q: %v", method, err)
+		return "", nil, err
 	}
 
 	pathLog := logsafe.Path(path)
-	log.Printf("[MAPPING] Testing %d patterns for: %s %s", len(mappingIDs), method, pathLog)
-
-	// Step 2: Test each pattern until match found
-	for i, mappingID := range mappingIDs {
-		// Get the mapping details
-		mappingData, err := c.redisClient.HGet(ctx, "heimdall:mappings:all", mappingID).Result()
-		if err != nil {
-			log.Printf("[MAPPING] Pattern %d/%d: ✗ Failed to get data for mapping_%s", i+1, len(mappingIDs), mappingID)
-			continue
-		}
-
-		var redisMapping RedisMapping
-		if err := json.Unmarshal([]byte(mappingData), &redisMapping); err != nil {
-			log.Printf("[MAPPING] Pattern %d/%d: ✗ Failed to parse data for mapping_%s", i+1, len(mappingIDs), mappingID)
-			continue
-		}
-
-		// Test if request path matches the pattern
-		log.Printf("[MAPPING] Pattern %d/%d: Testing '%s' against '%s'", i+1, len(mappingIDs), pathLog, redisMapping.PathPattern)
-		matched, err := regexp.MatchString(redisMapping.PathPattern, path)
-		if err != nil {
-			log.Printf("[MAPPING] Pattern %d/%d: ✗ Invalid regex '%s': %v", i+1, len(mappingIDs), redisMapping.PathPattern, err)
-			continue
-		}
-
-		if matched {
-			log.Printf("[MAPPING] Pattern %d/%d: ✓ MATCH! '%s' -> %s", i+1, len(mappingIDs), redisMapping.PathPattern, redisMapping.ActionName)
-
-			// Cache the result for future lookups (5 minute TTL as per spec)
-			cacheKey := fmt.Sprintf("heimdall:mappings:lookup:%s:%s", method, path)
-			log.Printf("[MAPPING] Caching result: heimdall:mappings:lookup:%s:%s -> mapping_%s (5min TTL)", method, pathLog, mappingID)
-			c.redisClient.SetEx(ctx, cacheKey, mappingID, 5*time.Minute)
-
-			// Convert to our Mapping struct
-			mapping := &Mapping{
-				Action: redisMapping.ActionName,
-				Path:   path,
-				Method: method,
-				Attributes: map[string]interface{}{
-					"mapping_id":   redisMapping.ID,
-					"path_pattern": redisMapping.PathPattern,
-					"action_id":    redisMapping.ActionID,
-					"description":  redisMapping.Description,
-				},
-			}
-
-			return redisMapping.ActionName, mapping, nil
-		} else {
-			log.Printf("[MAPPING] Pattern %d/%d: ✗ No match", i+1, len(mappingIDs))
-		}
+	matched := set.match(path)
+	if matched == nil {
+		set.markAbsent(path)
+		log.Printf("[MAPPING] ✗ No pattern matches found for %s %s (cache miss, %d patterns tested)", method, pathLog, len(set.patterns))
+		return "", nil, nil
 	}
 
-	// No match found
-	log.Printf("[MAPPING] ✗ No pattern matches found for %s %s", method, pathLog)
-	return "", nil, nil
+	// Cache the result for future lookups (5 minute TTL as per spec). The
+	// resolution already has its answer: a failure to cache it only costs the
+	// next lookup another scan.
+	cacheKey := lookupKeyPrefix + method + ":" + path
+	if err := c.redisClient.SetEx(ctx, cacheKey, matched.id, lookupCacheTTL).Err(); err != nil {
+		log.Printf("[MAPPING] ✗ Failed to cache the lookup of %s %s: %v", method, pathLog, err)
+	}
+
+	log.Printf("[MAPPING] ✓ Pattern match (cache miss): %s %s -> %s (pattern: %s)", method, pathLog, matched.mapping.ActionName, matched.mapping.PathPattern)
+	return matched.mapping.ActionName, toMapping(&matched.mapping, path, method), nil
+}
+
+// loadPatterns reads the patterns of a method from Redis with a fixed number of
+// commands: the ordered id list and one HMGET with all the mappings. Mappings
+// that are listed but missing, unreadable or with an invalid regex are skipped,
+// as the one-by-one scan did. Any Redis error fails the whole load: the lookup
+// must not match a less specific pattern because a more specific one could not
+// be read.
+func (c *client) loadPatterns(ctx context.Context, method string) (*patternSet, error) {
+	ids, err := c.redisClient.LRange(ctx, patternsKeyPrefix+method, 0, -1).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get patterns for method %s: %w", method, err)
+	}
+
+	set := newPatternSet(len(ids))
+	if len(ids) == 0 {
+		log.Printf("[MAPPING] Loaded patterns for method %q: none listed", method)
+		return set, nil
+	}
+
+	rows, err := c.redisClient.HMGet(ctx, mappingsKey, ids...).Result()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get mappings for method %s: %w", method, err)
+	}
+
+	var skipped []string
+	for i, row := range rows {
+		if i >= len(ids) {
+			break
+		}
+		data, ok := row.(string)
+		if !ok {
+			skipped = append(skipped, ids[i])
+			continue
+		}
+		var redisMapping RedisMapping
+		if err := json.Unmarshal([]byte(data), &redisMapping); err != nil {
+			skipped = append(skipped, ids[i])
+			continue
+		}
+		re, err := regexp.Compile(redisMapping.PathPattern)
+		if err != nil {
+			skipped = append(skipped, ids[i])
+			continue
+		}
+		set.patterns = append(set.patterns, compiledPattern{id: ids[i], mapping: redisMapping, re: re})
+	}
+
+	// One line per load, not per pattern: the ids of the first skipped mappings
+	// (missing, unreadable or with an invalid regex) are enough to find them.
+	skippedLog := skipped
+	if len(skippedLog) > maxSkippedLogged {
+		skippedLog = skippedLog[:maxSkippedLogged]
+	}
+	log.Printf("[MAPPING] Loaded patterns for method %q: %d usable of %d listed (%d skipped, mapping ids %v)",
+		method, len(set.patterns), len(ids), len(skipped), skippedLog)
+	return set, nil
 }
 
 // mockGetAction provides mock responses for testing
