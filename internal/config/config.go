@@ -18,6 +18,9 @@ type Config struct {
 	MappingServiceURL string
 	MappingAPIToken   string
 	MappingTimeout    time.Duration
+	// MappingPatternsTTL is how long the compiled path patterns (and the paths
+	// found to have no mapping) are kept in memory before Redis is read again.
+	MappingPatternsTTL time.Duration
 
 	// JWT settings
 	JWKSEndpoint string
@@ -63,6 +66,7 @@ func Load() (*Config, error) {
 		CerbosTimeout:                  2 * time.Second,
 		MappingServiceURL:              "",
 		MappingTimeout:                 500 * time.Millisecond,
+		MappingPatternsTTL:             30 * time.Second,
 		JWKSEndpoint:                   "",
 		JWTIssuer:                      "",
 		JWTTimeout:                     5 * time.Second,
@@ -102,6 +106,14 @@ func Load() (*Config, error) {
 	if mappingTimeout := os.Getenv("MAPPING_TIMEOUT_MS"); mappingTimeout != "" {
 		if t, err := strconv.Atoi(mappingTimeout); err == nil && t > 0 {
 			config.MappingTimeout = time.Duration(t) * time.Millisecond
+		}
+	}
+
+	if patternsTTL := os.Getenv("MAPPING_PATTERNS_TTL_SECONDS"); patternsTTL != "" {
+		if t, err := strconv.Atoi(patternsTTL); err == nil && t > 0 {
+			config.MappingPatternsTTL = time.Duration(t) * time.Second
+		} else {
+			return nil, fmt.Errorf("MAPPING_PATTERNS_TTL_SECONDS must be a positive integer")
 		}
 	}
 
@@ -256,6 +268,10 @@ func (c *Config) Validate() error {
 
 	if c.MappingTimeout <= 0 {
 		return fmt.Errorf("mapping timeout must be positive")
+	}
+
+	if c.MappingPatternsTTL <= 0 {
+		return fmt.Errorf("mapping patterns TTL must be positive")
 	}
 
 	if c.CacheTTLSeconds <= 0 {

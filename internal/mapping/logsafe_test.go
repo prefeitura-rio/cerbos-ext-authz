@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -20,12 +21,57 @@ import (
 const syntheticCPF = "12345678909"
 
 // fakeRedis answers the few commands the mapping lookup sends (GET, LRANGE,
-// HGET, SETEX) over RESP2, keeping the strings in memory.
+// HGET, HMGET, SETEX) over RESP2, keeping the strings in memory. It counts the
+// commands it receives, can answer slowly and can fail chosen commands.
 type fakeRedis struct {
-	mu      sync.Mutex
-	strings map[string]string
-	lists   map[string][]string
-	hashes  map[string]map[string]string
+	mu       sync.Mutex
+	strings  map[string]string
+	lists    map[string][]string
+	hashes   map[string]map[string]string
+	counts   map[string]int
+	delay    time.Duration
+	failures map[string]bool
+}
+
+// commandCounts returns a copy of how many times each command was received.
+func (f *fakeRedis) commandCounts() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]int, len(f.counts))
+	for k, v := range f.counts {
+		out[k] = v
+	}
+	return out
+}
+
+// totalCommands is the number of commands received so far.
+func (f *fakeRedis) totalCommands() int {
+	total := 0
+	for _, n := range f.commandCounts() {
+		total += n
+	}
+	return total
+}
+
+func (f *fakeRedis) resetCounts() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.counts = map[string]int{}
+}
+
+func (f *fakeRedis) setDelay(d time.Duration) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.delay = d
+}
+
+func (f *fakeRedis) setFailure(command string, fail bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failures == nil {
+		f.failures = map[string]bool{}
+	}
+	f.failures[strings.ToUpper(command)] = fail
 }
 
 func readCommand(r *bufio.Reader) ([]string, error) {
@@ -62,9 +108,26 @@ func readCommand(r *bufio.Reader) ([]string, error) {
 func bulk(s string) string { return fmt.Sprintf("$%d\r\n%s\r\n", len(s), s) }
 
 func (f *fakeRedis) reply(args []string) string {
+	name := strings.ToUpper(args[0])
+	if name == "HELLO" { // the handshake of each new connection, not part of a lookup
+		return "-ERR unknown command\r\n"
+	}
+	f.mu.Lock()
+	if f.counts == nil {
+		f.counts = map[string]int{}
+	}
+	f.counts[name]++
+	delay, failed := f.delay, f.failures[name]
+	f.mu.Unlock()
+	if delay > 0 {
+		time.Sleep(delay)
+	}
+	if failed {
+		return "-ERR injected failure\r\n"
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	switch strings.ToUpper(args[0]) {
+	switch name {
 	case "GET":
 		if v, ok := f.strings[args[1]]; ok {
 			return bulk(v)
@@ -85,6 +148,16 @@ func (f *fakeRedis) reply(args []string) string {
 			return bulk(v)
 		}
 		return "$-1\r\n"
+	case "HMGET":
+		out := fmt.Sprintf("*%d\r\n", len(args)-2)
+		for _, field := range args[2:] {
+			if v, ok := f.hashes[args[1]][field]; ok {
+				out += bulk(v)
+			} else {
+				out += "$-1\r\n"
+			}
+		}
+		return out
 	case "PING":
 		return "+PONG\r\n"
 	}
@@ -132,7 +205,7 @@ func TestRedisLookupLogsMaskTheCPFInThePath(t *testing.T) {
 	}
 	rdb := redis.NewClient(&redis.Options{Addr: fake.serve(t), Protocol: 2, DisableIdentity: true})
 	t.Cleanup(func() { _ = rdb.Close() })
-	c := &client{config: &Config{}, redisClient: rdb}
+	c := newClientWithRedis(&Config{}, rdb)
 
 	var buf bytes.Buffer
 	orig := log.Writer()
@@ -166,9 +239,7 @@ func TestRedisLookupLogsMaskTheCPFInThePath(t *testing.T) {
 		t.Fatalf("[MAPPING] logs leak the CPF in the path:\n%s", logs)
 	}
 	for _, want := range []string{
-		"Cache MISS: GET /v1/citizen/[CPF]/wallet",
-		"Testing '/v1/citizen/[CPF]/wallet' against '^/v1/citizen/[0-9]+/wallet$'",
-		"Caching result: heimdall:mappings:lookup:GET:/v1/citizen/[CPF]/wallet",
+		"Pattern match (cache miss): GET /v1/citizen/[CPF]/wallet -> citizen:read (pattern: ^/v1/citizen/[0-9]+/wallet$)",
 		"Cache HIT: GET /v1/citizen/[CPF]/wallet",
 		"Resolved: GET /v1/citizen/[CPF]/wallet -> citizen:read",
 		"No pattern matches found for GET /v1/other/[CPF]",

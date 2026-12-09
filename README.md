@@ -49,7 +49,20 @@ The service is configured using environment variables. Copy `.env.example` to `.
 | `CERBOS_TIMEOUT_SECONDS` | Timeout for Cerbos API calls (seconds) | `2` | No |
 | `MAPPING_SERVICE_URL` | Heimdall mapping service base URL | `http://admin-service.admin.svc.cluster.local:8080` | No |
 | `MAPPING_API_TOKEN` | Bearer token for mapping service authentication | - | No |
-| `MAPPING_TIMEOUT_MS` | Timeout for mapping service calls (milliseconds) | `500` | No |
+| `MAPPING_TIMEOUT_MS` | Time budget of one action-mapping lookup (milliseconds): every Redis command of the lookup together. When it runs out the lookup fails and the request is denied | `500` | No |
+| `MAPPING_PATTERNS_TTL_SECONDS` | How long the compiled path patterns of a method, and the paths found to have no mapping, stay in memory before Redis is read again | `30` | No |
+
+### Action Mapping Lookup
+
+The action of a request is resolved from the mappings Heimdall keeps in Redis (`heimdall:mappings:*`):
+
+1. a path already found to have no mapping is denied from memory, without touching Redis;
+2. otherwise the lookup key of the exact path (`heimdall:mappings:lookup:<method>:<path>`, 5 minutes) gives the mapping id, whose details are read with one `HGET`;
+3. otherwise the path is matched against the patterns of the method (`heimdall:mappings:patterns:<method>`, most specific first). The patterns are read with an `LRANGE` and one `HMGET` (two commands, however many patterns there are), compiled once and kept in memory for `MAPPING_PATTERNS_TTL_SECONDS`; the match is stored in the lookup key.
+
+A mapping created, changed or removed in Heimdall is seen by the pattern scan within `MAPPING_PATTERNS_TTL_SECONDS` (30 seconds by default) in each replica; a path that was already resolved keeps its own lookup key as before. The paths found to have no mapping are remembered only as long as the patterns they were scanned against (at most 4096 paths per method), so a new mapping is seen as soon as the patterns are reloaded.
+
+The lookup is bound by `MAPPING_TIMEOUT_MS`. Absence, timeout and any Redis error deny the request (`no_action_mapping`); a timeout or an error is never remembered as an absence, and nothing stale is served when the patterns cannot be reloaded. The scan writes a single log line per request, with the CPF in the path masked.
 
 ### JWT Authentication
 

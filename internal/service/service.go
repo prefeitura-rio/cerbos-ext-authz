@@ -71,6 +71,8 @@ func NewService(cfg *config.Config) (*Service, error) {
 		APIToken: cfg.MappingAPIToken,
 		Timeout:  cfg.MappingTimeout,
 		MockMode: cfg.MockMode,
+		// In-memory patterns of the mapping lookup
+		PatternsTTL: cfg.MappingPatternsTTL,
 	}
 	mappingClient := mapping.NewClient(mappingConfig)
 
