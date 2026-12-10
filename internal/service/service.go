@@ -83,6 +83,8 @@ func NewService(cfg *config.Config) (*Service, error) {
 		Timeout:        cfg.JWTTimeout,
 		CacheTTL:       cfg.JWKSCacheTTL,
 		GraceTTL:       cfg.JWKSGraceTTL,
+		// A kid the JWKS does not publish cannot make this replica fetch it sooner
+		MinRefreshInterval: cfg.JWKSMinRefreshInterval,
 	}
 	jwtParser := jwt.NewParser(jwtConfig)
 

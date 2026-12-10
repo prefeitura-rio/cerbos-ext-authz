@@ -73,6 +73,7 @@ The lookup is bound by `MAPPING_TIMEOUT_MS`. Absence, timeout and any Redis erro
 | `JWT_TIMEOUT_SECONDS` | Timeout for JWT validation operations | `5` | No |
 | `JWKS_CACHE_TTL_SECONDS` | JWKS cache TTL - triggers refresh when expired | `3600` (1 hour) | No |
 | `JWKS_GRACE_TTL_SECONDS` | Grace period for stale cache fallback | `86400` (24 hours) | No |
+| `JWKS_MIN_REFRESH_INTERVAL_SECONDS` | Minimum time between two JWKS fetches by one replica; a token with an unknown `kid` cannot make the service fetch sooner | `10` | No |
 | `JWT_DEBUG` | Enable detailed JWT validation debug logging | `false` | No |
 
 ### Caching & Performance
@@ -154,6 +155,7 @@ The service integrates with Cerbos PDP and supports JWT-based authentication wit
 - If the JWKS endpoint is unreachable during refresh, the service uses the stale cache
 - Stale cache is valid for `JWKS_GRACE_TTL_SECONDS` (default: 24 hours)
 - This ensures JWT validation continues working even during JWKS endpoint outages
+- A token whose `kid` is not in the cached JWKS triggers at most one fetch per `JWKS_MIN_REFRESH_INTERVAL_SECONDS` (concurrent requests share it); until the next allowed fetch such a token is rejected without calling the JWKS endpoint, and a key published after the last fetch is accepted on the first fetch the interval allows
 - Warning logs are emitted when using stale cache for monitoring/alerting
 
 ## API Endpoints

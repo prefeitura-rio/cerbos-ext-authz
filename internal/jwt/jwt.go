@@ -5,6 +5,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -17,6 +18,14 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 )
+
+// defaultMinRefreshInterval is the shortest time between two JWKS fetches by one
+// replica when Config.MinRefreshInterval is not set.
+const defaultMinRefreshInterval = 10 * time.Second
+
+// errRefreshThrottled reports that a JWKS fetch was not attempted because the
+// previous one finished less than MinRefreshInterval ago.
+var errRefreshThrottled = errors.New("JWKS refresh skipped: minimum refresh interval not elapsed")
 
 // Claims represents JWT claims with common Keycloak fields
 type Claims struct {
@@ -65,6 +74,9 @@ type Config struct {
 	Timeout        time.Duration
 	CacheTTL       time.Duration // Normal cache TTL (default: 1 hour)
 	GraceTTL       time.Duration // Grace period for stale cache (default: 24 hours)
+	// MinRefreshInterval is the minimum time between two JWKS fetches by this
+	// replica, whatever triggers them (default: 10 seconds).
+	MinRefreshInterval time.Duration
 }
 
 // parser implements the Parser interface
@@ -73,6 +85,7 @@ type parser struct {
 	httpClient *http.Client
 	jwksCache  *jwksCache
 	debug      bool
+	now        func() time.Time // clock, replaced in tests
 }
 
 // debugLog logs a message if debug mode is enabled
@@ -84,11 +97,19 @@ func (p *parser) debugLog(format string, args ...interface{}) {
 
 // jwksCache caches JWKS with automatic refresh and stale-while-revalidate support
 type jwksCache struct {
-	keys      map[string]*rsa.PublicKey
-	mu        sync.RWMutex
-	lastFetch time.Time
-	ttl       time.Duration // Normal TTL - triggers refresh
-	graceTTL  time.Duration // Grace period - allows stale cache on fetch failure
+	keys        map[string]*rsa.PublicKey
+	mu          sync.RWMutex
+	lastFetch   time.Time // last successful fetch: the age of keys
+	lastAttempt time.Time // end of the last fetch, successful or not: paces the next one
+	inflight    *jwksFlight
+	ttl         time.Duration // Normal TTL - triggers refresh
+	graceTTL    time.Duration // Grace period - allows stale cache on fetch failure
+}
+
+// jwksFlight is a JWKS fetch in progress, shared by every request that needs one meanwhile.
+type jwksFlight struct {
+	done chan struct{}
+	err  error
 }
 
 // NewParser creates a new JWT parser with JWKS fetching
@@ -103,6 +124,9 @@ func NewParser(config *Config) Parser {
 	}
 	if config.GraceTTL == 0 {
 		config.GraceTTL = 24 * time.Hour // Default: 24 hours
+	}
+	if config.MinRefreshInterval <= 0 {
+		config.MinRefreshInterval = defaultMinRefreshInterval
 	}
 
 	// Check if JWT debug mode is enabled
@@ -119,6 +143,7 @@ func NewParser(config *Config) Parser {
 			graceTTL: config.GraceTTL,
 		},
 		debug: debug,
+		now:   time.Now,
 	}
 }
 
@@ -217,14 +242,20 @@ func (p *parser) ParseToken(tokenString string) (*Claims, error) {
 	return claims, nil
 }
 
-// getPublicKey retrieves a public key by kid, using cache when available
-// Implements stale-while-revalidate pattern for resilience
+// getPublicKey retrieves a public key by kid, using cache when available.
+// Implements stale-while-revalidate pattern for resilience.
+//
+// The kid comes from an unauthenticated client, so it never decides by itself
+// whether the JWKS endpoint is called: every fetch, whatever triggers it, goes
+// through refreshJWKS, which shares one fetch among concurrent requests and
+// leaves at least MinRefreshInterval between two of them.
 func (p *parser) getPublicKey(kid string) (*rsa.PublicKey, error) {
 	// Read current cache state
 	p.jwksCache.mu.RLock()
 	cachedKey, keyExists := p.jwksCache.keys[kid]
-	cacheAge := time.Since(p.jwksCache.lastFetch)
+	lastFetch := p.jwksCache.lastFetch
 	p.jwksCache.mu.RUnlock()
+	cacheAge := p.now().Sub(lastFetch)
 
 	// FRESH CACHE: Return immediately if within normal TTL
 	if keyExists && cacheAge < p.jwksCache.ttl {
@@ -240,24 +271,38 @@ func (p *parser) getPublicKey(kid string) (*rsa.PublicKey, error) {
 		p.debugLog("✗ JWKS cache MISS for kid=%s - fetching from endpoint", kid)
 	}
 
-	// Try to fetch fresh JWKS
-	err := p.fetchJWKS()
+	// Try to fetch fresh JWKS (or reuse the fetch another request just made or is making)
+	err := p.refreshJWKS(lastFetch)
 	if err != nil {
-		// JWKS fetch failed
+		throttled := errors.Is(err, errRefreshThrottled)
+
+		// JWKS fetch failed or was not allowed yet
 		if keyExists {
 			// Check if we're still within grace period
 			if cacheAge < p.jwksCache.graceTTL {
 				// STALE-WHILE-REVALIDATE: Use stale cache as fallback
-				p.debugLog("⚠ JWKS fetch failed, using STALE cache for kid=%s (age: %s, grace: %s): %v",
-					kid, cacheAge.Round(time.Second), p.jwksCache.graceTTL, err)
-				log.Printf("[JWT] ⚠ WARNING: JWKS endpoint unreachable, using stale cache (age: %s) - this should be investigated",
-					cacheAge.Round(time.Second))
+				if throttled {
+					p.debugLog("⚠ JWKS refresh not due yet, using STALE cache for kid=%s (age: %s, grace: %s)",
+						kid, cacheAge.Round(time.Second), p.jwksCache.graceTTL)
+				} else {
+					p.debugLog("⚠ JWKS fetch failed, using STALE cache for kid=%s (age: %s, grace: %s): %v",
+						kid, cacheAge.Round(time.Second), p.jwksCache.graceTTL, err)
+					log.Printf("[JWT] ⚠ WARNING: JWKS endpoint unreachable, using stale cache (age: %s) - this should be investigated",
+						cacheAge.Round(time.Second))
+				}
 				return cachedKey, nil // Return stale key instead of failing
 			}
 			// Beyond grace period - cannot use stale cache
 			p.debugLog("✗ JWKS fetch failed and cache beyond grace period (age: %s, grace: %s): %v",
 				cacheAge.Round(time.Second), p.jwksCache.graceTTL, err)
 			return nil, fmt.Errorf("JWKS cache expired beyond grace period and fetch failed: %w", err)
+		}
+
+		// The kid is not cached. When the JWKS was already loaded and the next
+		// fetch is not due, the kid is unknown until the next allowed fetch.
+		if throttled && !lastFetch.IsZero() {
+			p.debugLog("✗ Kid '%s' not in cached JWKS and refresh not due yet", kid)
+			return nil, fmt.Errorf("key with kid '%s' not found in JWKS", kid)
 		}
 
 		// No cached key available - must fail
@@ -284,6 +329,51 @@ func (p *parser) getPublicKey(kid string) (*rsa.PublicKey, error) {
 
 	p.debugLog("✓ JWKS refreshed successfully for kid=%s", kid)
 	return key, nil
+}
+
+// refreshJWKS makes sure a fetch of the JWKS happens for a request that needs a
+// newer one than the one it saw (observed is the time of the last successful
+// fetch the request read from the cache), without letting requests multiply the
+// fetches:
+//   - if the cache was refreshed since the request read it, nothing is fetched:
+//     the request reads the cache again;
+//   - a fetch already in progress is shared: the request waits for it and gets
+//     its result (the wait is bounded by the fetch timeout);
+//   - otherwise, if the last fetch ended less than MinRefreshInterval ago, no
+//     fetch happens and errRefreshThrottled is returned;
+//   - otherwise this request does the fetch.
+func (p *parser) refreshJWKS(observed time.Time) error {
+	c := p.jwksCache
+
+	c.mu.Lock()
+	if c.lastFetch.After(observed) {
+		c.mu.Unlock()
+		return nil
+	}
+	if flight := c.inflight; flight != nil {
+		c.mu.Unlock()
+		<-flight.done
+		return flight.err
+	}
+	if !c.lastAttempt.IsZero() && p.now().Sub(c.lastAttempt) < p.config.MinRefreshInterval {
+		c.mu.Unlock()
+		return errRefreshThrottled
+	}
+	flight := &jwksFlight{done: make(chan struct{}), err: errors.New("JWKS fetch did not complete")}
+	c.inflight = flight
+	c.mu.Unlock()
+
+	// Release the waiters whatever happens in the fetch.
+	defer func() {
+		c.mu.Lock()
+		c.lastAttempt = p.now()
+		c.inflight = nil
+		c.mu.Unlock()
+		close(flight.done)
+	}()
+
+	flight.err = p.fetchJWKS()
+	return flight.err
 }
 
 // fetchJWKS fetches JWKS from the configured endpoint and updates cache
@@ -341,7 +431,7 @@ func (p *parser) fetchJWKS() error {
 	// Update cache with new keys (replaces all keys)
 	p.jwksCache.mu.Lock()
 	p.jwksCache.keys = newKeys
-	p.jwksCache.lastFetch = time.Now()
+	p.jwksCache.lastFetch = p.now()
 	p.jwksCache.mu.Unlock()
 
 	p.debugLog("✓ JWKS cache updated with %d keys", len(newKeys))
