@@ -56,3 +56,36 @@ func TestMappingTimeoutKeepsItsDefaultAndOverride(t *testing.T) {
 		t.Fatalf("MappingTimeout = %v, %v; want 250ms", cfg.MappingTimeout, err)
 	}
 }
+
+func TestJWKSMinRefreshIntervalDefaultsToTenSeconds(t *testing.T) {
+	setRequiredEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.JWKSMinRefreshInterval != 10*time.Second {
+		t.Fatalf("JWKSMinRefreshInterval = %v, want 10s", cfg.JWKSMinRefreshInterval)
+	}
+}
+
+func TestJWKSMinRefreshIntervalComesFromTheEnvironment(t *testing.T) {
+	setRequiredEnv(t)
+	t.Setenv("JWKS_MIN_REFRESH_INTERVAL_SECONDS", "30")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.JWKSMinRefreshInterval != 30*time.Second {
+		t.Fatalf("JWKSMinRefreshInterval = %v, want 30s", cfg.JWKSMinRefreshInterval)
+	}
+}
+
+func TestJWKSMinRefreshIntervalRejectsInvalidValues(t *testing.T) {
+	for _, value := range []string{"0", "-1", "abc", "1.5"} {
+		setRequiredEnv(t)
+		t.Setenv("JWKS_MIN_REFRESH_INTERVAL_SECONDS", value)
+		if _, err := Load(); err == nil {
+			t.Errorf("JWKS_MIN_REFRESH_INTERVAL_SECONDS=%q must be rejected", value)
+		}
+	}
+}

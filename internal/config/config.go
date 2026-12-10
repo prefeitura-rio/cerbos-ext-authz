@@ -28,6 +28,9 @@ type Config struct {
 	JWTTimeout   time.Duration
 	JWKSCacheTTL time.Duration
 	JWKSGraceTTL time.Duration
+	// JWKSMinRefreshInterval is the shortest time between two JWKS fetches by
+	// this replica: a token with an unknown kid cannot make it fetch sooner.
+	JWKSMinRefreshInterval time.Duration
 
 	// Performance settings
 	CacheTTLSeconds       int
@@ -151,6 +154,15 @@ func Load() (*Config, error) {
 		}
 	} else {
 		config.JWKSGraceTTL = 24 * time.Hour // Default: 24 hours
+	}
+
+	config.JWKSMinRefreshInterval = 10 * time.Second // Default: 10 seconds
+	if minRefresh := os.Getenv("JWKS_MIN_REFRESH_INTERVAL_SECONDS"); minRefresh != "" {
+		if t, err := strconv.Atoi(minRefresh); err == nil && t > 0 {
+			config.JWKSMinRefreshInterval = time.Duration(t) * time.Second
+		} else {
+			return nil, fmt.Errorf("JWKS_MIN_REFRESH_INTERVAL_SECONDS must be a positive integer")
+		}
 	}
 
 	// Cache settings
